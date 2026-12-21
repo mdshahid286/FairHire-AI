@@ -1,39 +1,51 @@
 """
-Nash Bargaining decision engine. Owned by Person C.
+Continuous Thresholded Log-Surplus Nash Bargaining Engine.
 
-Pure code, zero LLM calls, deterministic. Takes each agent's utility for the
-"hire" outcome, plus weights and disagreement points, and decides hire/reject.
-
-MODELING NOTE (flag this to the team if anyone questions it):
-Because the action space here is only {hire, reject}, "reject" IS the
-disagreement outcome by definition -- there's no separate agent-specific
-utility for "reject" to estimate. Standard n-person Nash bargaining says:
-a deal (hire) is only reached if EVERY player strictly gains relative to
-their disagreement point. If any agent's utility does not exceed its
-disagreement point, bargaining fails and the outcome falls back to reject.
-This means you do NOT need a numerical optimizer -- just check the sign of
-each gain, then take a weighted product of the positive gains.
+Replaces the unweighted conjunctive veto with a continuous compensatory decision rule:
+- Calculates surplus score: sum(w_i * ln(1 + max(0, u_i - d_i)))
+- In compensatory mode (default), decisions are made based on whether surplus_score >= threshold,
+  allowing bargaining weights to genuinely impact the outcome.
+- Supports strict non-compensatory veto mode via allow_compensatory=False.
 """
 
-from math import isclose
+from math import isclose, log, exp
+from typing import Dict, Any, Optional
 
 
-def nash_bargaining_decision(utilities: dict, weights: dict, disagreement_points: dict) -> dict:
+def compute_log_surplus_score(utilities: Dict[str, float], weights: Dict[str, float],
+                              disagreement_points: Dict[str, float]) -> float:
     """
-    utilities:            {"skills": 0.82, "experience": 0.74, "education": 0.60, "fairness": 0.91}
-    weights:               {"skills": 0.35, "experience": 0.30, "education": 0.15, "fairness": 0.20}
-                           (should sum to 1.0 -- typically produced by offline Shapley calibration)
-    disagreement_points:   {"skills": 0.3, "experience": 0.3, "education": 0.3, "fairness": 0.5}
-                           (agent's utility if rejected -- still being finalized by the team,
-                           see Section 8 of the project plan; these are placeholder defaults)
+    Calculates the continuous surplus score:
+        sum(w_i * ln(1 + max(0, u_i - d_i)))
+    Clamps surplus to a minimum of 0.0 before adding 1, avoiding log(0) domain errors.
+    """
+    score = 0.0
+    for agent, utility in utilities.items():
+        w_i = weights[agent]
+        d_i = disagreement_points[agent]
+        gain = utility - d_i
+        surplus = max(0.0, gain)
+        score += w_i * log(1.0 + surplus)
+    return score
+
+
+def nash_bargaining_decision(utilities: Dict[str, float], weights: Dict[str, float],
+                            disagreement_points: Dict[str, float],
+                            threshold: float = 0.15,
+                            allow_compensatory: bool = True) -> Dict[str, Any]:
+    """
+    Evaluates candidate hire/reject decision using Continuous Thresholded Log-Surplus rule.
+
+    Parameters:
+        utilities: dict of agent utilities {agent_id: score}
+        weights: dict of bargaining weights summing to 1.0
+        disagreement_points: dict of fallback disagreement thresholds
+        threshold: float threshold for log-surplus score (default 0.15)
+        allow_compensatory: bool indicating whether to allow strong agents to compensate
+                            for lower agents (default True). If False, enforces strict u_i > d_i veto.
 
     Returns:
-        {
-          "decision": "hire" | "reject",
-          "nash_product": float | None,   # None if rejected due to a non-positive gain
-          "gains": {agent: utility - disagreement_point, ...},
-          "reason": str
-        }
+        Dict with "decision", "surplus_score", "gains", "threshold", and "reason".
     """
     agents = utilities.keys()
     if agents != weights.keys() or agents != disagreement_points.keys():
@@ -43,26 +55,51 @@ def nash_bargaining_decision(utilities: dict, weights: dict, disagreement_points
         raise ValueError(f"weights must sum to 1.0, got {sum(weights.values())}")
 
     gains = {agent: utilities[agent] - disagreement_points[agent] for agent in agents}
+    surplus_score = compute_log_surplus_score(utilities, weights, disagreement_points)
 
-    non_gaining_agents = [agent for agent, gain in gains.items() if gain <= 0]
-    if non_gaining_agents:
-        return {
-            "decision": "reject",
-            "nash_product": None,
-            "gains": gains,
-            "reason": (
-                f"No feasible hire agreement: {non_gaining_agents} would not gain "
-                f"relative to their disagreement point, so the deal falls back to reject."
-            ),
-        }
-
-    nash_product = 1.0
-    for agent, gain in gains.items():
-        nash_product *= gain ** weights[agent]
+    if allow_compensatory:
+        # Compensatory mode: bypass strict u_i > d_i veto; strictly decide based on surplus_score >= threshold
+        if surplus_score >= threshold:
+            decision = "hire"
+            reason = (
+                f"Continuous log-surplus score ({surplus_score:.4f}) meets or exceeds "
+                f"threshold ({threshold:.4f}); compensatory agreement reached (hire)."
+            )
+        else:
+            decision = "reject"
+            reason = (
+                f"Continuous log-surplus score ({surplus_score:.4f}) falls below "
+                f"threshold ({threshold:.4f}); candidate rejected."
+            )
+    else:
+        # Non-compensatory mode: enforce strict u_i > d_i veto
+        non_gaining_agents = [agent for agent, gain in gains.items() if gain <= 0]
+        if non_gaining_agents:
+            decision = "reject"
+            reason = (
+                f"Strict veto triggered: {non_gaining_agents} did not gain relative to "
+                f"disagreement point (allow_compensatory=False)."
+            )
+        else:
+            if surplus_score >= threshold:
+                decision = "hire"
+                reason = (
+                    f"All agents gain relative to disagreement point and surplus score "
+                    f"({surplus_score:.4f}) meets threshold ({threshold:.4f})."
+                )
+            else:
+                decision = "reject"
+                reason = (
+                    f"Surplus score ({surplus_score:.4f}) falls below threshold "
+                    f"({threshold:.4f}) despite positive individual gains."
+                )
 
     return {
-        "decision": "hire",
-        "nash_product": nash_product,
+        "decision": decision,
+        "surplus_score": surplus_score,
         "gains": gains,
-        "reason": "All agents gain relative to their disagreement point; hire is the bargaining outcome.",
+        "threshold": threshold,
+        "reason": reason,
+        "nash_product": exp(surplus_score) if decision == "hire" else None,
+        "log_nash_product": surplus_score if decision == "hire" else None,
     }

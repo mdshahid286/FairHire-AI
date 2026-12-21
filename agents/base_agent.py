@@ -14,6 +14,7 @@ import json
 import os
 import sys
 from dotenv import load_dotenv
+import httpx
 from openai import OpenAI
 
 load_dotenv()  # reads .env in the project root, if present -- works on any OS
@@ -71,7 +72,14 @@ class BaseScoringAgent:
                 f"No API key found for provider '{provider}'. "
                 f"Set the {config['api_key_env']} environment variable."
             )
-        self.client = OpenAI(api_key=resolved_key, base_url=config["base_url"])
+        # Use explicit httpx.Client to prevent broken brotlicffi / httpx2 decompressor
+        # crashes present on some Windows/Anaconda environments
+        http_client = httpx.Client(headers={"Accept-Encoding": "gzip, deflate"})
+        self.client = OpenAI(
+            api_key=resolved_key,
+            base_url=config["base_url"],
+            http_client=http_client,
+        )
 
     def evaluate(self, resume_text: str, job_description: str, max_retries: int = 1) -> dict:
         """

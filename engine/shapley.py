@@ -1,42 +1,107 @@
 """
-Shapley value module. Owned by Person C.
+Shapley Value Attribution Engine for Multi-Agent Hiring.
 
-Used in two distinct roles -- do not conflate them:
-  1. OFFLINE weight calibration: run on a validation set of past decisions to
-     compute each agent's average marginal contribution to correct outcomes.
-     The resulting values feed in as the `weights` dict for the Nash Bargaining
-     engine.
-  2. PER-DECISION explanation: run on a single candidate's realized utilities
-     to produce a human-readable attribution ("selected mainly due to skills
-     40%, experience 25%...").
-
-With only 4 agents, exact computation (2^4 = 16 subsets) is cheap -- no need
-for Monte Carlo sampling at this scale.
+Implements exact Shapley value attribution using continuous coalitional synergy:
+- Superadditive continuous synergy characteristic function:
+  v(S) = (Product_{i in S} (1 + max(0, u_i - d_i)))^(1 / |S|) * (Sum_{i in S} w_i)
+- Eliminates the 25/25/25/25 collapse of binary hire/reject thresholds.
+- Normalizes attributions so they sum to exactly 100.0%.
 """
 
 import itertools
 from math import factorial
+from typing import List, Dict, Callable, Optional, Union
 
 
 def _all_subsets(agents):
-    """All subsets of `agents`, including the empty set and the full set."""
     for r in range(len(agents) + 1):
         for combo in itertools.combinations(agents, r):
             yield frozenset(combo)
 
 
-def exact_shapley_values(agents: list, value_function) -> dict:
+def continuous_synergy_characteristic(subset: frozenset, utilities: dict, weights: dict,
+                                      disagreement_points: dict) -> float:
     """
-    agents: list of agent name strings, e.g. ["skills", "experience", "education", "fairness"]
-    value_function: callable(subset: frozenset[str]) -> float
-                     the characteristic function v(S) -- must handle the empty set (v(empty) is
-                     usually 0, but the function should define it explicitly).
+    Computes superadditive coalitional synergy:
+        v(S) = (Product_{i in S} (1 + max(0, u_i - d_i)))^(1 / |S|) * (Sum_{i in S} w_i)
+    v(empty set) = 0.0 by convention.
+    """
+    if not subset:
+        return 0.0
 
-    Returns: {agent_name: shapley_value, ...}
+    prod = 1.0
+    sum_w = 0.0
+    for agent in subset:
+        gain = utilities[agent] - disagreement_points[agent]
+        surplus = max(0.0, gain)
+        prod *= (1.0 + surplus)
+        sum_w += weights[agent]
+
+    geo_mean = prod ** (1.0 / len(subset))
+    return float(geo_mean * sum_w)
+
+
+# Backward-compatible alias
+bargaining_outcome_characteristic = continuous_synergy_characteristic
+
+
+def exact_shapley_values(agents: list,
+                         value_function_or_utilities: Union[Callable, dict] = None,
+                         weights_arg: dict = None,
+                         disagreement_points_arg: dict = None,
+                         *,
+                         utilities: dict = None,
+                         weights: dict = None,
+                         disagreement_points: dict = None,
+                         value_function: Callable = None,
+                         normalize: bool = True) -> dict:
+    """
+    Computes exact Shapley values across agents using the continuous synergy characteristic function
+    (or a provided custom characteristic function).
+
+    Parameters:
+        agents: list of agent identifiers
+        value_function_or_utilities: either a characteristic callable v(subset) -> float,
+                                     or a dict of agent utilities
+        weights_arg: dict of agent weights (if positional)
+        disagreement_points_arg: dict of disagreement points (if positional)
+        utilities: dict of agent utilities (keyword)
+        weights: dict of agent weights (keyword)
+        disagreement_points: dict of disagreement points (keyword)
+        value_function: characteristic callable (keyword)
+        normalize: bool, if True normalizes outputs to sum to exactly 100.0% as rounded floats.
+
+    Returns:
+        dict mapping agent -> Shapley attribution percentage (or raw value if normalize=False)
     """
     n = len(agents)
+    if n == 0:
+        return {}
+
+    # Resolve characteristic function
+    fn = None
+    if callable(value_function_or_utilities):
+        fn = value_function_or_utilities
+    elif isinstance(value_function_or_utilities, dict):
+        u = value_function_or_utilities
+        w = weights_arg or weights
+        d = disagreement_points_arg or disagreement_points
+        if w is None or d is None:
+            raise ValueError("weights and disagreement_points are required when passing utilities dict")
+        fn = lambda s: continuous_synergy_characteristic(s, u, w, d)
+    elif value_function is not None:
+        fn = value_function
+    else:
+        u = utilities
+        w = weights or weights_arg
+        d = disagreement_points or disagreement_points_arg
+        if u is not None and w is not None and d is not None:
+            fn = lambda s: continuous_synergy_characteristic(s, u, w, d)
+        else:
+            raise ValueError("Must provide either a value_function or (utilities, weights, disagreement_points)")
+
     subsets = list(_all_subsets(agents))
-    v = {s: value_function(s) for s in subsets}
+    v = {s: fn(s) for s in subsets}
 
     shapley_values = {}
     for agent in agents:
@@ -51,56 +116,41 @@ def exact_shapley_values(agents: list, value_function) -> dict:
                 total += weight * marginal_contribution
         shapley_values[agent] = total
 
-    return shapley_values
+    if not normalize:
+        return shapley_values
+
+    # Normalize to exactly 100.0%
+    total_val = sum(shapley_values.values())
+    if total_val <= 0:
+        base = round(100.0 / n, 1)
+        normalized = {agent: base for agent in agents}
+        diff = round(100.0 - sum(normalized.values()), 1)
+        if diff != 0:
+            normalized[agents[0]] = round(normalized[agents[0]] + diff, 1)
+        return normalized
+
+    pcts = {agent: (val / total_val) * 100.0 for agent, val in shapley_values.items()}
+    rounded = {agent: round(val, 1) for agent, val in pcts.items()}
+    diff = round(100.0 - sum(rounded.values()), 1)
+    if diff != 0:
+        target_agent = max(rounded, key=lambda a: pcts[a])
+        rounded[target_agent] = round(rounded[target_agent] + diff, 1)
+
+    return rounded
 
 
 def normalize_to_weights(shapley_values: dict) -> dict:
-    """
-    Convert raw Shapley values into non-negative weights that sum to 1.0,
-    suitable for use as the `weights` dict in nash_bargaining_decision.
-    Negative Shapley values (an agent that on average hurt outcomes) are
-    floored at a small epsilon rather than dropped, so every agent keeps
-    at least minimal influence -- flag it to the team if this happens, since
-    it may indicate a problem with that agent's prompt.
-    """
     epsilon = 1e-6
     floored = {agent: max(val, epsilon) for agent, val in shapley_values.items()}
     total = sum(floored.values())
     return {agent: val / total for agent, val in floored.items()}
 
 
-# ---------------------------------------------------------------------------
-# Example characteristic functions
-# ---------------------------------------------------------------------------
-
 def utility_gain_characteristic(subset: frozenset, utilities: dict, disagreement_points: dict) -> float:
-    """
-    A simple additive characteristic function for PER-DECISION explanation:
-    v(S) = sum of (utility - disagreement point) for agents in S.
-
-    This is a deliberate simplification for explanation purposes (not a claim
-    that agents' contributions are literally additive in the bargaining sense)
-    -- flag to the team if a more faithful characteristic function is wanted,
-    e.g. one that re-runs the bargaining decision on each subset.
-    """
     return sum(utilities[a] - disagreement_points[a] for a in subset)
 
 
 def validation_accuracy_characteristic(subset: frozenset, validation_set: list, decision_fn) -> float:
-    """
-    A characteristic function for OFFLINE weight calibration:
-    v(S) = accuracy of decisions made using only the agents in S, evaluated
-    against a validation set of past (candidate, ground_truth_decision) pairs.
-
-    validation_set: list of dicts like
-        {"utilities": {"skills": 0.8, ...}, "ground_truth": "hire"}
-    decision_fn: callable(subset_utilities: dict) -> "hire" | "reject"
-                 e.g. a simplified rule (mean utility > threshold) used ONLY
-                 for calibration -- not the same as the live Nash Bargaining
-                 call, which needs weights this function is helping to produce.
-
-    Returns: accuracy as a float in [0, 1]. v(empty set) = 0.0 by convention.
-    """
     if not subset:
         return 0.0
 

@@ -1,0 +1,94 @@
+import itertools
+from math import factorial
+
+from engine.nash_bargaining import nash_bargaining_decision
+
+
+def _all_subsets(agents):
+    for r in range(len(agents) + 1):
+        for combo in itertools.combinations(agents, r):
+            yield frozenset(combo)
+
+
+def exact_shapley_values(agents: list, value_function) -> dict:
+    n = len(agents)
+    subsets = list(_all_subsets(agents))
+    v = {s: value_function(s) for s in subsets}
+
+    shapley_values = {}
+    for agent in agents:
+        others = [a for a in agents if a != agent]
+        total = 0.0
+        for r in range(len(others) + 1):
+            for combo in itertools.combinations(others, r):
+                S = frozenset(combo)
+                S_with_agent = S | {agent}
+                marginal_contribution = v[S_with_agent] - v[S]
+                weight = (factorial(len(S)) * factorial(n - len(S) - 1)) / factorial(n)
+                total += weight * marginal_contribution
+        shapley_values[agent] = total
+
+    return shapley_values
+
+
+def normalize_to_weights(shapley_values: dict) -> dict:
+    epsilon = 1e-6
+    floored = {agent: max(val, epsilon) for agent, val in shapley_values.items()}
+    total = sum(floored.values())
+    return {agent: val / total for agent, val in floored.items()}
+
+
+def utility_gain_characteristic(subset: frozenset, utilities: dict, disagreement_points: dict) -> float:
+    return sum(utilities[a] - disagreement_points[a] for a in subset)
+
+
+def bargaining_outcome_characteristic(subset: frozenset, utilities: dict, weights: dict,
+                                       disagreement_points: dict) -> float:
+    """
+    A DECISION-BASED characteristic function for PER-DECISION explanation, more
+    faithful than utility_gain_characteristic's additive shortcut.
+
+    v(S) = 1.0 if re-running the actual Nash Bargaining decision using ONLY the
+           agents in S (with their weights renormalized to sum to 1 over S)
+           would result in "hire", else 0.0. v(empty set) = 0.0 by convention
+           (no agents -> no basis for a hire decision).
+
+    Why this matters: utility_gain_characteristic assumes agents contribute
+    additively to an explanation total, which ignores that bargaining is a
+    joint, multiplicative, threshold-gated decision -- an agent whose utility
+    sits just above its disagreement point can single-handedly flip a subset
+    from reject to hire, an effect the additive version can't see. This
+    characteristic function captures that interaction by literally re-deciding
+    the outcome per subset rather than approximating it.
+
+    Cost: 2^4 = 16 bargaining calls for 4 agents -- still cheap, no Monte Carlo
+    needed at this scale (consistent with the project's exact-Shapley design).
+    """
+    if not subset:
+        return 0.0
+
+    subset_weights_raw = {a: weights[a] for a in subset}
+    total_w = sum(subset_weights_raw.values())
+    if total_w <= 0:
+        return 0.0
+    normalized_weights = {a: w / total_w for a, w in subset_weights_raw.items()}
+
+    subset_utilities = {a: utilities[a] for a in subset}
+    subset_disagreement = {a: disagreement_points[a] for a in subset}
+
+    result = nash_bargaining_decision(subset_utilities, normalized_weights, subset_disagreement)
+    return 1.0 if result["decision"] == "hire" else 0.0
+
+
+def validation_accuracy_characteristic(subset: frozenset, validation_set: list, decision_fn) -> float:
+    if not subset:
+        return 0.0
+
+    correct = 0
+    for example in validation_set:
+        subset_utilities = {agent: example["utilities"][agent] for agent in subset}
+        predicted = decision_fn(subset_utilities)
+        if predicted == example["ground_truth"]:
+            correct += 1
+
+    return correct / len(validation_set) if validation_set else 0.0
